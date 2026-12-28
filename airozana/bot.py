@@ -4,6 +4,7 @@ import html
 import json
 import logging
 import os
+import random
 import re
 import subprocess
 import textwrap
@@ -30,6 +31,12 @@ FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 USER_AGENT = "AIRozanaBot/1.0 (+https://github.com/NAYAKVANSH/airozana)"
 REQUIRED_ENV = ("GEMINI_API_KEY", "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID")
 RETRYABLE_HTTP = {429, 500, 502, 503, 504}
+PRIMARY_TEXT_MODEL = "gemini-3.8-flash"
+FALLBACK_TEXT_MODEL = "gemini-3.5-flash-lite"
+
+
+class GeminiUnavailableError(RuntimeError):
+    """Raised when all configured Gemini models fail with temporary errors."""
 
 
 def env(name, default=""):
@@ -83,7 +90,8 @@ def post_json(url, body, headers=None, label=None, timeout=180):
     return json.loads(raw)
 
 
-def with_retries(fn, attempts=3, base_delay=10, description="request"):
+def with_retries(fn, attempts=3, base_delay=5, max_delay=45, description="request"):
+    """Retry transient failures using exponential backoff with jitter."""
     for attempt in range(attempts):
         try:
             return fn()
@@ -92,9 +100,27 @@ def with_retries(fn, attempts=3, base_delay=10, description="request"):
             retryable = is_retryable_error(cause)
             if attempt == attempts - 1 or not retryable:
                 raise
-            delay = base_delay * (attempt + 1)
-            log.warning("%s failed (%s); retrying in %ss (%d/%d)", description, e, delay, attempt + 1, attempts)
+            exp_delay = min(max_delay, base_delay * (2 ** attempt))
+            delay = round(exp_delay * random.uniform(0.75, 1.25), 2)
+            log.warning(
+                "%s failed (%s); retrying in %.2fs (%d/%d)",
+                description,
+                e,
+                delay,
+                attempt + 1,
+                attempts,
+            )
             time.sleep(delay)
+
+
+def text_model_candidates():
+    primary = env("TEXT_MODEL") or PRIMARY_TEXT_MODEL
+    fallback = env("FALLBACK_TEXT_MODEL") or FALLBACK_TEXT_MODEL
+    models = []
+    for m in (primary, fallback):
+        if m and m not in models:
+            models.append(m)
+    return models
 
 
 def gemini_parts(model, body):
@@ -120,7 +146,32 @@ def gemini_parts(model, body):
             raise RuntimeError(f"Gemini returned empty content parts (finishReason: {reason})")
         return parts
 
-    return with_retries(call, attempts=3, base_delay=20, description=f"Gemini {model}")
+    return with_retries(call, attempts=3, base_delay=5, max_delay=45, description=f"Gemini {model}")
+
+
+def gemini_parts_with_fallback(models, body):
+    """Try primary Gemini model, then fall back only on temporary/retryable errors."""
+    errors = []
+    for i, model in enumerate(models):
+        try:
+            parts = gemini_parts(model, body)
+            if i > 0:
+                log.info("Fallback model %s succeeded after primary model failure", model)
+            return model, parts
+        except Exception as e:
+            cause = e.__cause__ if e.__cause__ is not None else e
+            if not is_retryable_error(cause):
+                log.error("Permanent error from Gemini (%s); not retrying or falling back: %s", model, e)
+                raise
+            errors.append(f"{model}: {e}")
+            if i < len(models) - 1:
+                log.warning(
+                    "Gemini (%s) failed after retries (%s); falling back to %s",
+                    model,
+                    e,
+                    models[i + 1],
+                )
+    raise GeminiUnavailableError(f"All Gemini models failed ({', '.join(models)}): {'; '.join(errors)}")
 
 
 def extract_json(text):
@@ -132,23 +183,23 @@ def extract_json(text):
 
 
 def ask(prompt):
-    model = env("TEXT_MODEL") or "gemini-3.8-flash"
+    models = text_model_candidates()
     body = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json"},
     }
     for attempt in range(2):
-        parts = gemini_parts(model, body)
+        model_used, parts = gemini_parts_with_fallback(models, body)
         text_parts = [p["text"] for p in parts if not p.get("thought") and isinstance(p.get("text"), str)]
         if not text_parts:
-            raise RuntimeError(f"Gemini {model} returned no text output")
+            raise RuntimeError(f"Gemini {model_used} returned no text output")
         raw = "\n".join(text_parts)
         try:
             return extract_json(raw)
         except json.JSONDecodeError as e:
             if attempt == 1:
-                raise RuntimeError(f"Gemini {model} returned invalid JSON: {e}") from e
-            log.warning("Invalid JSON from %s (%s); retrying once", model, e)
+                raise RuntimeError(f"Gemini {model_used} returned invalid JSON: {e}") from e
+            log.warning("Invalid JSON from %s (%s); retrying once", model_used, e)
 
 
 def headlines():
@@ -534,6 +585,19 @@ def main():
     )
 
 
+def format_failure_alert(err):
+    if isinstance(err, GeminiUnavailableError):
+        return (
+            "⚠️ <b>AIRozana run failed — Gemini temporarily unavailable</b>\n"
+            "All configured Gemini models failed after retries (temporary error such as HTTP 503/429).\n"
+            "No post was published. Please retry later or check the GitHub Actions log."
+        )
+    return (
+        f"⚠️ <b>AIRozana run failed ({html.escape(type(err).__name__)})</b>\n"
+        "No post was published. Check the GitHub Actions log for details."
+    )
+
+
 if __name__ == "__main__":
     try:
         main()
@@ -541,7 +605,7 @@ if __name__ == "__main__":
         log.error("AIRozana run failed: %s", e)
         if env("TELEGRAM_TOKEN") and env("TELEGRAM_CHAT_ID"):
             try:
-                say(f"⚠️ AIRozana run failed: {html.escape(type(e).__name__)}. Check the GitHub Actions log.", parse_mode="HTML")
+                say(format_failure_alert(e), parse_mode="HTML")
             except Exception as notify_err:
                 log.warning("Could not send failure alert to Telegram: %s", notify_err)
         raise
