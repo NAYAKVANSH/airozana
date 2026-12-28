@@ -1,20 +1,26 @@
 name: AIRozana daily
 on:
   schedule:
-    - cron: "17 0 * * *"   # 05:47 IST
+    - cron: "17 0 * * *"   # 05:47 IST (00:17 UTC)
   workflow_dispatch:
 permissions:
   contents: write
-concurrency: airozana
+concurrency:
+  group: airozana
+  cancel-in-progress: false
 jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 80
     steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core python3-pil
-      - run: /usr/bin/python3 airozana/bot.py
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core python3-pil
+      - name: Run AIRozana bot
+        run: /usr/bin/python3 -u airozana/bot.py
         env:
+          PYTHONUNBUFFERED: "1"
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -27,5 +33,9 @@ jobs:
             git config user.name airozana-bot
             git config user.email bot@users.noreply.github.com
             git add airozana/history.txt
-            git diff --cached --quiet || (git commit -m "AIRozana: save topic" && git push)
+            if ! git diff --cached --quiet; then
+              git commit -m "AIRozana: save topic"
+              git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
+              git push origin "HEAD:${GITHUB_REF_NAME}"
+            fi
           fi
