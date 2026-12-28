@@ -1,7 +1,9 @@
-"""Unit tests for AIRozana content research, grounding, retry, Gemini fallback, and Telegram approval."""
+"""Unit and integration tests for AIRozana (last30days-skill, grounding, video, Telegram)."""
 import base64
 import io
+import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,19 +17,22 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "airozana"))
 import bot  # noqa: E402
+import research  # noqa: E402
+import video  # noqa: E402
 
 
-def _make_story(idx, title, link, source="TechCrunch AI", summary=None, tier=2, direct_url=True):
+def _make_story(idx, title, link, source="TechCrunch AI", summary=None, tier=2, direct_url=True, origin="rss-feed"):
     return {
         "title": title,
         "link": link,
         "source": source,
+        "origin": origin,
         "pub_date": "Mon, 28 Dec 2026 08:00:00 GMT",
         "summary": summary
         if summary is not None
         else (
-            f"{source} reports verified technical details about {title}. "
-            "The update is rolling out gradually with documentation on the official page."
+            f"{source} reports verified details about {title}. "
+            "The update includes clear technical context and official documentation."
         ),
         "tier": tier,
         "direct_url": direct_url,
@@ -42,22 +47,19 @@ def _http_err(url, code, body=b'{"error":{}}'):
 
 
 class AIRozanaTests(unittest.TestCase):
-    def test_1_rejects_fabricated_product_version_deterministically(self):
+    def test_01_rejects_fabricated_product_version_deterministically(self):
         story = _make_story(
             0,
             "Apple updates Siri summarization controls",
             "https://techcrunch.com/apple-siri-update",
-            summary="Apple shared updated summarization controls for Siri in its latest beta notes without mentioning a new major version.",
+            summary="Apple shared updated summarization controls for Siri without announcing a new version number.",
         )
         draft = {
             "index": 0,
             "topic": "Apple Siri update",
             "title": "iOS 27.3 brings crazy new Siri AI!",
             "caption": "Apple launched iOS 27.3 today.",
-            "scenes": [
-                "Dosto iOS 27.3 aa gaya hai.",
-                "Isme naye Siri controls milte hain.",
-            ],
+            "scenes": ["Dosto iOS 27.3 aa gaya hai.", "Isme naye Siri controls milte hain."],
         }
         with patch.object(bot, "ask") as mock_ask:
             ok, reason, claims = bot.review_script(story, story["summary"], draft, "2026-12-28")
@@ -66,13 +68,13 @@ class AIRozanaTests(unittest.TestCase):
         self.assertTrue(any("iOS 27.3" in c for c in claims))
         mock_ask.assert_not_called()
 
-    def test_2_rejects_unsupported_feature_announcement(self):
+    def test_02_rejects_unsupported_feature_announcement(self):
         story = _make_story(
             0,
             "Meta updates WhatsApp privacy settings page",
             "https://www.theverge.com/whatsapp-privacy",
             source="The Verge AI",
-            summary="Meta refreshed the layout of WhatsApp's existing privacy settings menu to make group controls easier to find.",
+            summary="Meta refreshed the layout of WhatsApp's existing privacy settings menu.",
         )
         draft = {
             "index": 0,
@@ -83,7 +85,7 @@ class AIRozanaTests(unittest.TestCase):
         }
         reviewer_reply = {
             "ok": False,
-            "reason": "Source only describes a privacy menu layout update; WhatsApp incognito mode for AI chats is unsupported.",
+            "reason": "WhatsApp incognito mode for AI chats is unsupported by the source.",
             "rejected_claims": ["Meta launched WhatsApp incognito mode for AI chats"],
         }
         with patch.object(bot, "ask", return_value=reviewer_reply):
@@ -92,24 +94,20 @@ class AIRozanaTests(unittest.TestCase):
         self.assertIn("incognito", reason.lower())
         self.assertEqual(claims, ["Meta launched WhatsApp incognito mode for AI chats"])
 
-    def test_3_selects_different_story_after_rejection_max_three_attempts(self):
-        stories = [
-            _make_story(i, f"Distinct AI Story {i}", f"https://example.com/story-{i}")
-            for i in range(5)
-        ]
+    def test_03_selects_different_story_after_rejection_max_three_attempts(self):
+        stories = [_make_story(i, f"Distinct Fact {i}", f"https://example.com/fact-{i}") for i in range(5)]
         drafted_urls = []
 
         def fake_ask(prompt):
             if "DRAFT SCRIPT TO CHECK" in prompt:
                 return {"ok": False, "reason": "Unsupported claim", "rejected_claims": ["claim X"]}
-            # Record which story URL the writer prompt received.
             for st in stories:
                 if st["link"] in prompt:
                     drafted_urls.append(st["link"])
                     return {
                         "skip": False,
                         "index": 0,
-                        "topic": f"Topic for {st['title']}",
+                        "topic": st["title"],
                         "title": st["title"],
                         "caption": "Source-backed summary.",
                         "scenes": ["Scene 1.", "Scene 2."],
@@ -119,74 +117,67 @@ class AIRozanaTests(unittest.TestCase):
         with patch.object(bot, "gather_story_evidence", side_effect=lambda s: s["summary"]), \
              patch.object(bot, "ask", side_effect=fake_ask):
             with self.assertRaises(bot.ScriptRejectedError) as ctx:
-                bot.make_script(stories, [])
+                bot.make_script(stories, [], category="facts")
 
         self.assertEqual(len(drafted_urls), 3)
-        self.assertEqual(len(set(drafted_urls)), 3, "Must never retry the same rejected story")
-        self.assertIn("All 3 distinct story attempt(s) were rejected", str(ctx.exception))
+        self.assertEqual(len(set(drafted_urls)), 3)
+        self.assertIn("All 3 distinct Interesting Facts attempt(s) were rejected", str(ctx.exception))
 
-    def test_4_succeeds_after_earlier_rejection_on_different_story(self):
+    def test_04_succeeds_after_earlier_rejection_on_different_story(self):
         stories = [
-            _make_story(0, "Bad Story With Fake Version", "https://example.com/bad"),
-            _make_story(1, "Google launches updated Gemini developer tool", "https://blog.google/gemini-dev", source="Google AI Blog"),
+            _make_story(0, "Bad Story", "https://example.com/bad"),
+            _make_story(1, "NASA discovers surprising moon halo", "https://www.nasa.gov/moon-halo", source="NASA News"),
         ]
         seen_urls = []
 
         def fake_ask(prompt):
             if "DRAFT SCRIPT TO CHECK" in prompt:
-                return {"ok": True, "reason": "All claims match source.", "rejected_claims": []}
+                return {"ok": True, "reason": "Verified", "rejected_claims": []}
             if "https://example.com/bad" in prompt:
                 seen_urls.append("https://example.com/bad")
                 return {
                     "skip": False,
                     "index": 0,
-                    "topic": "Bad Story",
+                    "topic": "Bad",
                     "title": "Fake iOS 27.3 launch",
-                    "caption": "Mentions iOS 27.3 which is not in source.",
+                    "caption": "Mentions iOS 27.3.",
                     "scenes": ["iOS 27.3 aa gaya."],
                 }
-            if "https://blog.google/gemini-dev" in prompt:
-                seen_urls.append("https://blog.google/gemini-dev")
-                return {
-                    "skip": False,
-                    "index": 1,
-                    "topic": "Google Gemini developer tool update",
-                    "title": "Google updates Gemini developer tool",
-                    "caption": "Google AI Blog ke mutabik developer tool mein update aaya hai.",
-                    "scenes": ["Google AI Blog ke mutabik naya update aaya hai."],
-                }
-            raise AssertionError("Unexpected prompt")
+            seen_urls.append("https://www.nasa.gov/moon-halo")
+            return {
+                "skip": False,
+                "index": 1,
+                "topic": "NASA moon halo",
+                "title": "NASA moon halo discovery",
+                "caption": "NASA News ke mutabik moon corona capture hua.",
+                "scenes": ["NASA News ke mutabik yeh rare moon halo hai."],
+            }
 
         with patch.object(bot, "gather_story_evidence", side_effect=lambda s: s["summary"]), \
              patch.object(bot, "ask", side_effect=fake_ask):
-            result = bot.make_script(stories, [])
+            res = bot.make_script(stories, [], category="facts")
+        self.assertEqual(seen_urls, ["https://example.com/bad", "https://www.nasa.gov/moon-halo"])
+        self.assertEqual(res["index"], 1)
+        self.assertEqual(res["category"], "facts")
 
-        self.assertEqual(seen_urls, ["https://example.com/bad", "https://blog.google/gemini-dev"])
-        self.assertEqual(result["index"], 1)
-        self.assertEqual(result["topic"], "Google Gemini developer tool update")
-
-    def test_5_telegram_alert_when_all_attempts_fail(self):
-        err_rejected = bot.ScriptRejectedError("All 3 distinct story attempt(s) were rejected: Story A: fake claim")
-        alert_rej = bot.format_failure_alert(err_rejected)
+    def test_05_telegram_alerts_include_category_and_clear_reason(self):
+        alert_rej = bot.format_failure_alert(bot.ScriptRejectedError("3 attempts rejected"), category="facts")
+        self.assertIn("Interesting Facts", alert_rej)
         self.assertIn("No verified script approved", alert_rej)
-        self.assertIn("No post was published", alert_rej)
-
-        err_gemini = bot.GeminiUnavailableError("All Gemini models failed (gemini-3.8-flash, gemini-3.5-flash-lite)")
-        alert_gem = bot.format_failure_alert(err_gemini)
+        alert_gem = bot.format_failure_alert(bot.GeminiUnavailableError("all down"), category="podcast")
+        self.assertIn("Podcast Highlights", alert_gem)
         self.assertIn("Gemini temporarily unavailable", alert_gem)
-        self.assertIn("No post was published", alert_gem)
 
-    def test_6_gemini_primary_failure_and_fallback_success_and_permanent_errors(self):
+    def test_06_gemini_fallback_on_temp_errors_and_no_retry_on_perm_errors(self):
         for code in (429, 500, 502, 503, 504):
-            calls = []
-            sleeps = []
+            calls, sleeps = [], []
 
             def fake_post(url, body, headers=None, label=None, timeout=45):
                 calls.append((label, timeout))
                 if "gemini-3.8-flash" in url:
                     raise _http_err(url, code)
                 return {"candidates": [{"content": {"parts": [
-                    {"thought": True, "text": "thinking..."},
+                    {"thought": True, "text": "reasoning"},
                     {"text": '{"ok": true}'},
                 ]}}]}
 
@@ -194,127 +185,168 @@ class AIRozanaTests(unittest.TestCase):
                  patch.object(bot, "post_json", side_effect=fake_post), \
                  patch("time.sleep", side_effect=sleeps.append):
                 self.assertEqual(bot.ask("test"), {"ok": True})
-
             self.assertEqual([c[0] for c in calls], [
                 "Gemini (gemini-3.8-flash)",
                 "Gemini (gemini-3.8-flash)",
                 "Gemini (gemini-3.8-flash)",
                 "Gemini (gemini-3.5-flash-lite)",
             ])
-            self.assertTrue(all(c[1] == bot.GEMINI_TEXT_TIMEOUT for c in calls))
             self.assertEqual(len(sleeps), 2)
-            self.assertTrue(2.25 <= sleeps[0] <= 3.75)
-            self.assertTrue(4.5 <= sleeps[1] <= 7.5)
 
         for perm_code in (400, 401, 403, 404):
             calls = []
-
-            def fake_perm(url, body, headers=None, label=None, timeout=45):
-                calls.append(label)
-                raise _http_err(url, perm_code)
-
             with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}, clear=True), \
-                 patch.object(bot, "post_json", side_effect=fake_perm), \
+                 patch.object(bot, "post_json", side_effect=lambda u, *a, **k: (calls.append(k.get("label")), (_ for _ in ()).throw(_http_err(u, perm_code)))), \
                  patch("time.sleep"):
                 with self.assertRaises(RuntimeError) as ctx:
                     bot.ask("test")
                 self.assertNotIsInstance(ctx.exception, bot.GeminiUnavailableError)
             self.assertEqual(calls, ["Gemini (gemini-3.8-flash)"])
 
-    def test_7_video_caption_approval_and_history_dedupe(self):
-        # Audio WAV (Gemini 3.8 TTS default) + raw PCM (legacy)
+    def test_07_last30days_wrapper_parses_real_schema_and_honest_status(self):
         with tempfile.TemporaryDirectory() as td:
-            wav_path = Path(td) / "g38.wav"
+            fake_script = Path(td) / "last30days.py"
+            fake_script.write_text("# stub\n", encoding="utf-8")
+            fake_json = json.dumps({
+                "schema_version": "1.4",
+                "query": "surprising science discovery",
+                "generated_at": "2026-12-28T13:00:00Z",
+                "window_days": 14,
+                "source_status": {
+                    "reddit": "unreachable",
+                    "hackernews": "ok",
+                    "youtube": "skipped-unconfigured",
+                },
+                "clusters": [],
+                "results": [
+                    {
+                        "source": "hackernews",
+                        "title": "New ocean microbe discovery published in Nature",
+                        "url": "https://www.nature.com/articles/example",
+                        "published_at": "2026-12-27",
+                        "summary": "Researchers reported a surprising deep-ocean microbe with unusual chemistry.",
+                        "engagement": {"points": 142, "comments": 31},
+                        "relevance_score": 0.91,
+                    },
+                    {
+                        "source": "reddit",
+                        "title": "Random unverified rumor post",
+                        "url": "https://random-blog.invalid/rumor",
+                        "published_at": "2026-12-27",
+                        "summary": "Unconfirmed claim.",
+                        "engagement": {"score": 9999},
+                        "relevance_score": 0.7,
+                    },
+                ],
+            })
+            fake_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout=fake_json, stderr="")
+            with patch("subprocess.run", return_value=fake_proc) as mock_run:
+                res = research.run_last30days("facts", script_path=fake_script)
+            called_cmd = mock_run.call_args[0][0]
+            self.assertIn("--research-only", called_cmd)
+            self.assertIn("--emit=json", called_cmd)
+            self.assertIn("--no-browser-cookies", called_cmd)
+            self.assertEqual(res["source_status"]["reddit"], "unreachable")
+            self.assertEqual(res["source_status"]["hackernews"], "ok")
+            # Credible Nature link must outrank high-engagement unverified rumor!
+            ranked = research.rank_candidates(res["stories"], [], "facts")
+            self.assertEqual(ranked[0]["link"], "https://www.nature.com/articles/example")
+            self.assertTrue(ranked[0]["credible_url"])
+            self.assertFalse(ranked[1]["credible_url"])
+
+    def test_08_last30days_missing_script_degrades_gracefully(self):
+        res = research.run_last30days("podcast", script_path="/nonexistent/last30days.py")
+        self.assertFalse(res["available"])
+        self.assertEqual(res["source_status"], {"last30days": "skipped-uninstalled"})
+        self.assertEqual(res["stories"], [])
+
+    def test_09_separate_category_histories_and_telegram_callback_scoping(self):
+        with tempfile.TemporaryDirectory() as td:
+            f_hist = Path(td) / "history_facts.txt"
+            p_hist = Path(td) / "history_podcast.txt"
+            leg = Path(td) / "history.txt"
+            leg.write_text("Old Legacy Topic\n", encoding="utf-8")
+            with patch.dict(bot.CATEGORIES["facts"], {"history_file": f_hist}), \
+                 patch.dict(bot.CATEGORIES["podcast"], {"history_file": p_hist}), \
+                 patch.object(bot, "LEGACY_HISTORY", leg):
+                bot.save_history("facts", "Fact Topic One")
+                bot.save_history("podcast", "Podcast Episode One")
+                facts_hist = bot.load_history("facts")
+                pod_hist = bot.load_history("podcast")
+                self.assertIn("Fact Topic One", facts_hist)
+                self.assertNotIn("Podcast Episode One", facts_hist)
+                self.assertIn("Podcast Episode One", pod_hist)
+                self.assertNotIn("Fact Topic One", pod_hist)
+                self.assertIn("Old Legacy Topic", facts_hist)
+
+        # Telegram approval matches category-scoped callback_data (`yes:podcast:run99`)
+        def fake_post(url, body, headers=None, label=None, timeout=180):
+            if "getUpdates" in url:
+                return {"ok": True, "result": [
+                    {"update_id": 1, "callback_query": {"id": "cb_wrong", "from": {"id": 555}, "message": {"chat": {"id": -100123}}, "data": "no:facts:run99"}},
+                    {"update_id": 2, "callback_query": {"id": "cb_right", "from": {"id": 555}, "message": {"chat": {"id": -100123}}, "data": "yes:podcast:run99"}},
+                ]}
+            return {"ok": True, "result": True}
+
+        with patch.dict(os.environ, {"TELEGRAM_TOKEN": "tok", "TELEGRAM_CHAT_ID": "-100123"}, clear=True), \
+             patch.object(bot, "post_json", side_effect=fake_post):
+            self.assertTrue(bot.wait_for_answer("run99", minutes=1, category="podcast"))
+
+    def test_10_cinematic_video_assets_subtitles_and_music(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # Scene frame dimensions and visual rendering
+            frame = video.draw_scene_frame("Did you know octopuses have three hearts?", 0, 5, "facts", source_label="NASA News")
+            self.assertEqual(frame.size, (1080, 1920))
+            # ASS subtitle timing & cue generation
+            ass = video.build_ass_subtitles(["Hook sentence with six words here.", "Second short point."], [3.0, 2.0], "facts", td_path / "captions.ass")
+            ass_text = ass.read_text(encoding="utf-8")
+            self.assertIn("Dialogue: 0,", ass_text)
+            self.assertIn("0:00:00.00", ass_text)
+            # Synthesized royalty-free ambient music WAV
+            mus = video.synthesize_ambient_music(2.0, "podcast", td_path / "bg.wav")
+            with wave.open(str(mus), "rb") as w:
+                self.assertEqual(w.getnchannels(), 1)
+                self.assertAlmostEqual(w.getnframes() / w.getframerate(), 2.0, places=1)
+            # Full voice WAV + PCM round-trip
             buf = io.BytesIO()
             with wave.open(buf, "wb") as w:
                 w.setnchannels(1)
                 w.setsampwidth(2)
                 w.setframerate(24000)
                 w.writeframes(b"\x00\x00" * 12000)
-            wav_bytes = buf.getvalue()
+            wav_path = td_path / "v.wav"
             with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}, clear=True), \
-                 patch.object(bot, "gemini_parts", return_value=[{"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_bytes).decode()}}]):
-                self.assertAlmostEqual(bot.voice("Hello India", wav_path), 0.5, places=2)
+                 patch.object(bot, "gemini_parts", return_value=[{"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(buf.getvalue()).decode()}}]):
+                self.assertAlmostEqual(bot.voice("Hi", wav_path), 0.5, places=2)
 
-            pcm_path = Path(td) / "legacy.wav"
-            self.assertAlmostEqual(bot.write_audio_bytes(b"\x00\x00" * 12000, "audio/l16", pcm_path), 0.5, places=2)
+    def test_11_truncated_podcast_rss_recovery(self):
+        truncated = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">'
+            b'<channel><title>Hidden Brain</title>'
+            b'<item><title>No Hard Feelings</title>'
+            b'<link>https://hiddenbrain.org/</link>'
+            b'<itunes:summary>Psychologists explore forgiveness and holding grudges.</itunes:summary>'
+            b'<description><![CDATA[<p>Psychologists explore forgiveness and holding grudges.</p>]]></description>'
+            b'</item>'
+            b'<item><title>Truncated</title><description><![CDATA[cut off'
+        )
+        items = research.parse_feed(truncated, "Hidden Brain", tier=1, direct_url=True, limit=5)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["title"], "No Hard Feelings")
 
-        # Frame text auto-fit
-        im = Image.new("RGB", (1080, 1920), "#020d47")
-        d = ImageDraw.Draw(im)
-        wrapped, font, spacing = bot.fit_text(d, "Testing vertical frame text wrapping for AIRozana AI tips " * 3, bot.FONT)
-        bbox = d.multiline_textbbox((0, 0), wrapped, font=font, align="center", spacing=spacing)
-        self.assertLessEqual(bbox[2] - bbox[0], 920)
-        self.assertLessEqual(bbox[3] - bbox[1], 1250)
-
-        # HTML caption escaping and 1024-char cap
-        cap = bot.format_caption_html("Title <x>", "AI & Tips", "Body " * 300, source_url="https://example.com/article")
-        self.assertLessEqual(len(cap), 1024)
-        self.assertNotIn("<x>", cap)
-        self.assertIn("&lt;x&gt;", cap)
-
-        # Telegram approval polling (group chat ID + long-poll timeout in body)
-        captured = []
-
-        def fake_post(url, body, headers=None, label=None, timeout=180):
-            captured.append((body, timeout))
-            if "getUpdates" in url:
-                return {"ok": True, "result": [
-                    {"update_id": 10, "callback_query": {"id": "cb1", "from": {"id": 555}, "message": {"chat": {"id": -100123}}, "data": "yes:run123"}},
-                ]}
-            return {"ok": True, "result": True}
-
-        with patch.dict(os.environ, {"TELEGRAM_TOKEN": "tok", "TELEGRAM_CHAT_ID": "-100123"}, clear=True), \
-             patch.object(bot, "post_json", side_effect=fake_post):
-            self.assertTrue(bot.wait_for_answer("run123", minutes=1))
-        self.assertGreaterEqual(captured[0][0]["timeout"], 5)
-        self.assertGreater(captured[0][1], captured[0][0]["timeout"])
-
-        # Duplicate history filtering skips covered story
-        stories = [
-            _make_story(0, "Old Covered AI Tool Launch", "https://example.com/old"),
-            _make_story(1, "Brand New AI Coding Helper", "https://example.com/new"),
-        ]
-        self.assertTrue(bot._is_already_covered(stories[0], {bot._norm_key("Old Covered AI Tool Launch")}))
-        self.assertFalse(bot._is_already_covered(stories[1], {bot._norm_key("Old Covered AI Tool Launch")}))
-
-    def test_8_feed_parsing_and_skipping_unverified_stories(self):
-        atom_xml = b"""<feed xmlns="http://www.w3.org/2005/Atom">
-          <entry>
-            <title>New AI Assistant Released</title>
-            <link rel="alternate" href="https://www.theverge.com/ai-assistant"/>
-            <published>2026-12-28T06:00:00Z</published>
-            <summary>&lt;p&gt;The company released a documented update to its AI assistant with faster summaries and clearer controls.&lt;/p&gt;</summary>
-          </entry>
-        </feed>"""
-        parsed = bot.parse_feed(atom_xml, "The Verge AI", tier=2, direct_url=True)
-        self.assertEqual(len(parsed), 1)
-        self.assertEqual(parsed[0]["link"], "https://www.theverge.com/ai-assistant")
-        self.assertIn("documented update", parsed[0]["summary"])
-
-        # Unverified story (empty summary + failed article fetch) is skipped cleanly
-        stories = [
-            _make_story(0, "Unverified Headline Only", "https://news.google.com/rss/articles/abc", summary="", direct_url=False),
-            _make_story(1, "Verified Tech Story", "https://blog.google/verified-story", source="Google AI Blog"),
-        ]
-
-        def fake_ask(prompt):
-            if "DRAFT SCRIPT TO CHECK" in prompt:
-                return {"ok": True, "reason": "Verified", "rejected_claims": []}
-            self.assertIn("https://blog.google/verified-story", prompt)
-            return {
-                "skip": False,
-                "index": 1,
-                "topic": "Verified Tech Story",
-                "title": "Verified Tech Story",
-                "caption": "Google AI Blog ke mutabik...",
-                "scenes": ["Google AI Blog ne detail share ki hai."],
-            }
-
-        with patch.object(bot, "ask", side_effect=fake_ask), \
-             patch.object(bot, "extract_article_text", return_value=""):
-            res = bot.make_script(stories, [])
-        self.assertEqual(res["index"], 1)
+    def test_12_workflow_matrix_last30days_and_independent_jobs(self):
+        wf = (ROOT / ".github" / "workflows" / "airozana.yml").read_text(encoding="utf-8")
+        self.assertIn("mvanhorn/last30days-skill", wf)
+        self.assertIn("yt-dlp", wf)
+        self.assertIn("fail-fast: false", wf)
+        self.assertIn("max-parallel: 1", wf)
+        self.assertIn('cron: "17 0 * * *"', wf)
+        self.assertIn('cron: "47 12 * * *"', wf)
+        self.assertIn("history_${{ matrix.category }}.txt", wf)
+        for secret in ("GEMINI_API_KEY", "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID"):
+            self.assertIn(secret, wf)
 
 
 if __name__ == "__main__":

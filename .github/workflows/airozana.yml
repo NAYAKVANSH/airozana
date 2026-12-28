@@ -1,40 +1,108 @@
 name: AIRozana daily
 on:
   schedule:
-    - cron: "17 0 * * *"   # 05:47 IST (00:17 UTC)
+    - cron: "17 0 * * *"    # 05:47 IST (00:17 UTC) — Interesting Facts
+    - cron: "47 12 * * *"   # 18:17 IST (12:47 UTC) — Podcast Highlights
   workflow_dispatch:
+    inputs:
+      category:
+        description: "Content category to run"
+        required: false
+        type: choice
+        default: "both"
+        options:
+          - both
+          - facts
+          - podcast
 permissions:
   contents: write
 concurrency:
   group: airozana
   cancel-in-progress: false
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      categories: ${{ steps.select.outputs.categories }}
+    steps:
+      - id: select
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            if [ "${{ github.event.schedule }}" = "47 12 * * *" ]; then
+              echo 'categories=["podcast"]' >> "$GITHUB_OUTPUT"
+            else
+              echo 'categories=["facts"]' >> "$GITHUB_OUTPUT"
+            fi
+          elif [ "${{ inputs.category }}" = "facts" ]; then
+            echo 'categories=["facts"]' >> "$GITHUB_OUTPUT"
+          elif [ "${{ inputs.category }}" = "podcast" ]; then
+            echo 'categories=["podcast"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'categories=["facts","podcast"]' >> "$GITHUB_OUTPUT"
+          fi
+
   run:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 80
+    strategy:
+      # Run sequentially so two jobs never collide on Telegram getUpdates (HTTP 409)
+      # or history pushes; fail-fast: false ensures failure in one category never stops the other.
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        category: ${{ fromJSON(needs.plan.outputs.categories) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core python3-pil
-      - name: Run AIRozana bot
-        run: /usr/bin/python3 -u airozana/bot.py
+      - name: Install free yt-dlp (YouTube transcripts & podcast channels)
+        run: /usr/bin/python3 -m pip install --break-system-packages --quiet yt-dlp
+      - name: Install last30days-skill research engine
+        run: |
+          rm -rf .last30days
+          git clone --depth 1 https://github.com/mvanhorn/last30days-skill.git .last30days
+          /usr/bin/python3 .last30days/skills/last30days/scripts/last30days.py --diagnose --no-browser-cookies | head -n 40 || true
+      - name: Run AIRozana (${{ matrix.category }})
+        run: /usr/bin/python3 -u airozana/bot.py --category "${{ matrix.category }}"
         env:
           PYTHONUNBUFFERED: "1"
+          CATEGORY: ${{ matrix.category }}
+          LAST30DAYS_SCRIPT: ${{ github.workspace }}/.last30days/skills/last30days/scripts/last30days.py
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
-      - name: Remember the topic
+          # Optional — only used if you choose to configure them in GitHub Secrets:
+          BRAVE_API_KEY: ${{ secrets.BRAVE_API_KEY }}
+          SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
+          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
+          SCRAPECREATORS_API_KEY: ${{ secrets.SCRAPECREATORS_API_KEY }}
+          XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+      - name: Upload research & video artifact (${{ matrix.category }})
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: airozana-${{ matrix.category }}-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            out/${{ matrix.category }}/research.json
+            out/${{ matrix.category }}/captions.ass
+            out/${{ matrix.category }}/video.mp4
+          retention-days: 7
+      - name: Remember topic (${{ matrix.category }})
         run: |
-          if [ -f airozana/history.txt ]; then
+          HIST="airozana/history_${{ matrix.category }}.txt"
+          if [ -f "$HIST" ]; then
             git config user.name airozana-bot
             git config user.email bot@users.noreply.github.com
-            git add airozana/history.txt
+            git add "$HIST"
             if ! git diff --cached --quiet; then
-              git commit -m "AIRozana: save topic"
+              git commit -m "AIRozana (${{ matrix.category }}): save topic"
               git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
               git push origin "HEAD:${GITHUB_REF_NAME}"
             fi
